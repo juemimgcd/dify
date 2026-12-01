@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterable
 from datetime import datetime
-from json import JSONDecodeError
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Session, aliased, sessionmaker
 
+from core.db.session_factory import sessionmaker_for
 from extensions.ext_storage import storage
 from libs.datetime_utils import naive_utc_now
-from models.dataset import Document
 from models.knowledge_fs import KnowledgeFSUpgradeFileLease, KnowledgeFSUpgradeFileLeaseStatus
 from models.model import UploadFile
+from repositories.file.upload_file_repository import UploadFileRepository
+from services.file_adapters import build_upload_file_reclaimer
 
 
 def active_upgrade_file_ids(
@@ -75,7 +75,7 @@ def release_upgrade_file_lease(
     upload_file_id: str,
     now: datetime | None = None,
 ) -> bool:
-    """Release one lease and fulfill deferred cleanup after the last protection ends."""
+    """Release the job's lease in the caller's transaction. Return True if it stages an orphan for deletion."""
 
     released_at = now or naive_utc_now()
     leases = list(
@@ -94,14 +94,9 @@ def release_upgrade_file_lease(
     still_protected = any(
         lease.status == KnowledgeFSUpgradeFileLeaseStatus.ACTIVE and lease.expires_at > released_at for lease in leases
     )
-    if not cleanup_requested or still_protected or _legacy_document_references_file(session, upload_file_id):
+    if not cleanup_requested or still_protected:
         return False
-    upload_file = session.get(UploadFile, upload_file_id)
-    if upload_file is None:
-        return False
-    storage.delete(upload_file.key)
-    session.delete(upload_file)
-    return True
+    return _reclaim_deferred_file(session, upload_file_id, during_sweep=False)
 
 
 def cleanup_deferred_upgrade_files(
@@ -110,7 +105,7 @@ def cleanup_deferred_upgrade_files(
     limit: int = 100,
     now: datetime | None = None,
 ) -> int:
-    """Retry bounded cleanup requests after abandoned migration leases expire."""
+    """Sweep up to limit deferred files without active leases and return the number of upload records removed."""
 
     cleanup_at = now or naive_utc_now()
     with session_maker() as session:
@@ -151,38 +146,35 @@ def cleanup_deferred_upgrade_files(
                 for lease in leases
             ):
                 continue
-            if _legacy_document_references_file(session, upload_file_id):
+            if _reclaim_deferred_file(session, upload_file_id, during_sweep=True):
+                cleaned += 1
+            else:
                 for lease in leases:
                     lease.cleanup_requested_at = None
-                continue
-            upload_file = session.get(UploadFile, upload_file_id)
-            if upload_file is None:
-                for lease in leases:
-                    lease.cleanup_requested_at = None
-                continue
-            storage.delete(upload_file.key)
-            session.delete(upload_file)
-            cleaned += 1
     return cleaned
 
 
-def _legacy_document_references_file(session: Session, upload_file_id: str) -> bool:
-    candidates = session.scalars(
-        sa.select(Document.data_source_info).where(
-            Document.data_source_type == "upload_file",
-            Document.data_source_info.contains(upload_file_id),
-        )
+def _reclaim_deferred_file(session: Session, upload_file_id: str, *, during_sweep: bool) -> bool:
+    """Given locked, unprotected leases, stage deletion only if all file owners have released the upload.
+
+    Release may defer on busy owners or large histories; the cleanup request survives for the sweep.
+    The sweep checks full history and propagates owner lock conflicts so its transaction can retry.
+    Return False for a missing or retained upload. The blob is deleted only after the caller commits.
+    """
+    tenant_id = session.scalar(sa.select(UploadFile.tenant_id).where(UploadFile.id == upload_file_id))
+    if tenant_id is None:
+        return False
+    maker = sessionmaker_for(session)
+    files = UploadFileRepository(session_factory=maker)
+    reclaimer = build_upload_file_reclaimer(session_factory=maker, files=files, scan_full_chat_history=during_sweep)
+    deleted_ids = reclaimer.delete_unreferenced_files_in_session(
+        session,
+        tenant_id=tenant_id,
+        file_ids=[upload_file_id],
+        delete_blob=storage.delete,
+        retry_on_contention=during_sweep,
     )
-    for candidate in candidates:
-        if not candidate:
-            continue
-        try:
-            payload = json.loads(candidate)
-        except (JSONDecodeError, TypeError):
-            continue
-        if isinstance(payload, dict) and str(payload.get("upload_file_id") or "") == upload_file_id:
-            return True
-    return False
+    return upload_file_id in deleted_ids
 
 
 __all__ = [
